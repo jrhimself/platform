@@ -8,6 +8,10 @@ This repository has no version numbers: a merge to `main` is the release and cal
 
 ## [2026-12-04]
 
+### Changed
+
+- **Every `handwerk` issue or pull request is assigned to the owner, so GitHub mails them.** A comment or an issue by a bot notifies only people who watch the repository, so without the assignment a failed release or a waiting major update reached nobody. Both workflows take an optional `assignee`; by default it is the owner of the repository when that is a user account.
+
 ### Added
 
 - **Dependabot pull requests with only patch and minor updates merge by themselves once every check is green.** `dependabot-automerge.yml` reads the update types from Dependabot's commit message, waits for the caller's check workflows, and merges with a squash. A major update, a red check or a foreign commit gets the label `handwerk` and one comment instead. Caller: `examples/dependabot-automerge.yml`.

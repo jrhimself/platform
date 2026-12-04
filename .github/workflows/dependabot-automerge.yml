@@ -3,8 +3,9 @@ name: Dependabot automerge
 # Reusable. Merges a Dependabot pull request by itself once every check on it is green, when every
 # update in it is a patch or a minor version. Anything else waits for a person: a major update, a
 # red check, a commit by someone other than Dependabot, an update whose kind cannot be read, or a
-# merge that GitHub refuses. That pull request gets the label `handwerk` and one comment that says
-# why, which notifies the owner.
+# merge that GitHub refuses. That pull request gets the label `handwerk`, one comment that says why,
+# and is assigned to the owner (input `assignee`), because only the assignment makes GitHub mail them:
+# a comment by a bot reaches nobody who does not watch the repository.
 #
 # The caller runs on `workflow_run` of its own check workflows (see examples/dependabot-automerge.yml),
 # so this job runs on the default branch with a token that may merge. It never checks out, builds or
@@ -32,6 +33,11 @@ on:
         required: false
         type: string
         default: ""
+      assignee:
+        description: "GitHub login that every `handwerk` pull request is assigned to, so GitHub mails them. Empty: the owner of the repository when that is a user account."
+        required: false
+        type: string
+        default: ""
       dry-run:
         description: "Decide and report, but do not merge, label, comment or start anything."
         required: false
@@ -49,7 +55,7 @@ jobs:
       actions: write # read the check runs of the pull request, start dispatch-after-merge
       checks: read
       contents: write # merge
-      issues: write # label and comment on the pull request
+      issues: write # label, comment on and assign the pull request
       pull-requests: write
       statuses: read
     steps:
@@ -64,6 +70,7 @@ jobs:
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           DISPATCH: ${{ inputs.dispatch-after-merge }}
           DRY_RUN: ${{ inputs.dry-run }}
+          ASSIGNEE: ${{ inputs.assignee }}
         run: |
           python3 - <<'PY'
           import json
@@ -110,6 +117,34 @@ jobs:
               return gh(["api", "-X", method, path, "--input", "-"], payload, check)
 
 
+          def assignee():
+              """Login that gets every handwerk item assigned: the input, else a user that owns the repository."""
+              if "login" not in state:
+                  login = (os.environ.get("ASSIGNEE") or "").strip().lstrip("@")
+                  if not login:
+                      owner = OWNER
+                      kind = subprocess.run(["gh", "api", f"users/{owner}", "--jq", ".type"], capture_output=True,
+                                            text=True, encoding="utf-8").stdout.strip()
+                      login = owner if kind == "User" else ""
+                  state["login"] = login
+              return state["login"]
+
+
+          def assign(number):
+              """Assign the issue or pull request, so GitHub notifies the person by mail. Never fails the run."""
+              login = assignee()
+              if not login:
+                  return
+              result = subprocess.run(
+                  ["gh", "api", "-X", "POST", f"repos/{REPO}/issues/{number}/assignees", "--input", "-",
+                   "--jq", "[.assignees[].login] | join(\",\")"],
+                  input=json.dumps({"assignees": [login]}), capture_output=True, text=True, encoding="utf-8",
+              )
+              if result.returncode != 0 or login.lower() not in result.stdout.lower().split(","):
+                  print(f"::warning::#{number} could not be assigned to {login}: "
+                        f"{(result.stderr or result.stdout).strip()[:300]}")
+
+
           def done(text):
               log(text)
               sys.exit(0)
@@ -133,6 +168,7 @@ jobs:
                   check=False,
               )
               post("POST", f"repos/{REPO}/issues/{number}/labels", {"labels": [LABEL]}, check=False)
+              assign(number)
               comment_once(
                   number,
                   key,
