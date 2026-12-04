@@ -1,0 +1,561 @@
+name: Security release
+
+# Reusable. Puts a security fix in a package that ships with the application into production by
+# itself, as a patch release, when nothing else is waiting to be released.
+#
+# 1. Compares the runtime dependencies (`npm audit --omit=dev`, lockfile only) of the last release
+#    tag with the default branch. An advisory that the tag has and the branch no longer has is a
+#    fix that is not live yet. Development dependencies (build tools, tests, Wrangler) never ship
+#    and never start a release.
+# 2. Releases only when every commit since that tag is from Dependabot or from this workflow, or
+#    changes nothing but Markdown, docs/ or .github/. Other unreleased work needs the owner's go,
+#    so the run opens an issue instead.
+# 3. Raises the patch version in package.json and package-lock.json, adds a `### Security` section
+#    to CHANGELOG.md, pushes that commit to the default branch, and starts the caller's own deploy
+#    workflow by hand (it tests, deploys, runs the smoke check and creates the tag and release).
+# 4. If that deploy fails after production changed, it rolls the Worker back to the version that
+#    was live before (`wrangler rollback`) and opens an issue. A release made of dependency updates
+#    has no database migration, so the code rollback is the whole rollback.
+#
+# Everything this workflow cannot do by itself becomes an issue with the label `handwerk`: a fix
+# waiting behind other work, a failed release, a high or critical advisory in a shipped package
+# without any fix, or an error in this workflow. An issue closes by itself once the cause is gone.
+
+on:
+  workflow_call:
+    inputs:
+      cloudflare-account-id:
+        description: "Cloudflare account id of the Worker, for reading the live version and a rollback."
+        required: true
+        type: string
+      directory:
+        description: "Directory of the package.json whose version is released, its CHANGELOG.md and the Worker config."
+        required: false
+        type: string
+        default: "."
+      lockfile-directory:
+        description: "Directory of package-lock.json. When it differs from `directory`, `directory` is an npm workspace inside it."
+        required: false
+        type: string
+        default: ""
+      worker-config:
+        description: "Wrangler config of the production Worker, relative to `directory`."
+        required: false
+        type: string
+        default: "wrangler.jsonc"
+      tag-prefix:
+        description: "Release tags are this prefix plus the version, for example `v` (v1.2.3) or `portaal-v`."
+        required: false
+        type: string
+        default: "v"
+      deploy-workflow:
+        description: "The caller's production workflow file. It must have workflow_dispatch and release the version in package.json."
+        required: false
+        type: string
+        default: "deploy-prod.yml"
+      ignore-paths:
+        description: "Space-separated extra path patterns (fnmatch) whose commits do not count as unreleased work, for example `sjabloon/*`."
+        required: false
+        type: string
+        default: ""
+      prod-url:
+        description: "Optional production URL, checked after a rollback."
+        required: false
+        type: string
+        default: ""
+      changelog-language:
+        description: "`en` or `nl`: the language of the CHANGELOG.md entry."
+        required: false
+        type: string
+        default: "en"
+      node-version:
+        description: "Node.js version for npm and Wrangler."
+        required: false
+        type: string
+        default: "22"
+      dry-run:
+        description: "Decide and report, but change nothing: no commit, deploy, rollback or issue."
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      cloudflare_api_token:
+        description: "The caller's deploy token. Without it nothing is released, because a rollback would be impossible."
+        required: false
+
+permissions: {}
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: write # start the deploy workflow and follow its run
+      contents: write # push the version commit, read tags
+      issues: write # report what needs a person
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Check and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token }}
+          PACKAGE_DIR: ${{ inputs.directory }}
+          LOCKFILE_DIR: ${{ inputs.lockfile-directory }}
+          WORKER_CONFIG: ${{ inputs.worker-config }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          DEPLOY_WORKFLOW: ${{ inputs.deploy-workflow }}
+          IGNORE_PATHS: ${{ inputs.ignore-paths }}
+          PROD_URL: ${{ inputs.prod-url }}
+          LANGUAGE: ${{ inputs.changelog-language }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import datetime
+          import fnmatch
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          import zoneinfo
+
+          E = os.environ
+          REPO = E["GITHUB_REPOSITORY"]
+          BRANCH = E.get("DEFAULT_BRANCH") or subprocess.run(
+              ["gh", "api", f"repos/{REPO}", "--jq", ".default_branch"], capture_output=True, text=True
+          ).stdout.strip() or "main"
+          RUN_URL = f"{E['GITHUB_SERVER_URL']}/{REPO}/actions/runs/{E['GITHUB_RUN_ID']}"
+          TMP = pathlib.Path(E["RUNNER_TEMP"])
+          ROOT = pathlib.Path.cwd()
+          DIR = os.path.normpath(E.get("PACKAGE_DIR") or ".")
+          LOCK_DIR = os.path.normpath(E.get("LOCKFILE_DIR") or DIR)
+          WORKSPACE = "" if DIR == LOCK_DIR else os.path.relpath(DIR, LOCK_DIR).replace(os.sep, "/")
+          PREFIX = E["TAG_PREFIX"]
+          DEPLOY = E["DEPLOY_WORKFLOW"]
+          CONFIG = E["WORKER_CONFIG"]
+          DUTCH = E.get("LANGUAGE", "en").strip().lower() == "nl"
+          DRY = E.get("DRY_RUN") == "true"
+          PROD_URL = E.get("PROD_URL", "").strip()
+          LABEL = "handwerk"
+          BOTS = {
+              "49699333+dependabot[bot]@users.noreply.github.com",
+              "41898282+github-actions[bot]@users.noreply.github.com",
+          }
+          SAFE = ["*.md", "docs/*", ".github/*"] + E.get("IGNORE_PATHS", "").split()
+          SEVERITY = {"critical": 4, "high": 3, "moderate": 2, "low": 1, "info": 0}
+
+          T_WAIT = "Beveiligingsfix wacht op een release"
+          T_FAILED = "Automatische beveiligingsrelease mislukt"
+          T_NOFIX = "Kwetsbaarheid in de app zonder oplossing"
+          T_ERROR = "Beveiligingscheck liep vast"
+          if WORKSPACE:
+              T_WAIT, T_FAILED, T_NOFIX, T_ERROR = (f"{t} ({WORKSPACE})" for t in (T_WAIT, T_FAILED, T_NOFIX, T_ERROR))
+
+
+          def log(text):
+              print(text)
+              summary = E.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as handle:
+                      handle.write(text + "\n\n")
+
+
+          def run(args, cwd=None, check=True, stdin=None, env=None):
+              result = subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8",
+                                      env={**E, **(env or {})})
+              if check and result.returncode != 0:
+                  raise RuntimeError(f"{' '.join(args[:4])}: {(result.stderr or result.stdout).strip()[-600:]}")
+              return result
+
+
+          def out(*args, **kwargs):
+              return run(list(args), **kwargs).stdout.strip()
+
+
+          # Issues ------------------------------------------------------------------------------
+
+          def open_issue(title):
+              found = json.loads(out("gh", "issue", "list", "--repo", REPO, "--state", "open", "--label", LABEL,
+                                     "--limit", "100", "--json", "number,title"))
+              return next((item["number"] for item in found if item["title"] == title), None)
+
+
+          def report(title, body, key):
+              """Open the issue with this title, or comment on it; once per key."""
+              marker = f"<!-- security-release:{key} -->"
+              text = f"{marker}\n{body}\n\n[Run]({RUN_URL})"
+              if DRY:
+                  log(f"Dry run, issue not written: **{title}**\n\n{body}")
+                  return
+              run(["gh", "label", "create", LABEL, "--repo", REPO, "--color", "D93F0B",
+                   "--description", "Wacht op Joey: de automatisering kon dit niet zelf"], check=False)
+              number = open_issue(title)
+              if number is None:
+                  run(["gh", "issue", "create", "--repo", REPO, "--title", title, "--label", LABEL,
+                       "--body-file", "-"], stdin=text)
+                  log(f"Issue opened: {title}")
+                  return
+              seen = json.loads(out("gh", "issue", "view", str(number), "--repo", REPO, "--json", "body,comments"))
+              if marker in seen["body"] or any(marker in c["body"] for c in seen["comments"]):
+                  return
+              run(["gh", "issue", "comment", str(number), "--repo", REPO, "--body-file", "-"], stdin=text)
+              log(f"Issue #{number} updated: {title}")
+
+
+          def resolve(title, why):
+              number = open_issue(title)
+              if number is None:
+                  return
+              if DRY:
+                  log(f"Dry run, issue #{number} not closed: {title}")
+                  return
+              run(["gh", "issue", "close", str(number), "--repo", REPO, "--comment", why])
+              log(f"Issue #{number} closed: {title}")
+
+
+          def key_of(*parts):
+              return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
+          # Facts -------------------------------------------------------------------------------
+
+          def last_tag():
+              pattern = re.compile(re.escape(PREFIX) + r"(\d+)\.(\d+)\.(\d+)")
+              tags = [t for t in out("git", "tag", "--list", f"{PREFIX}*").splitlines() if pattern.fullmatch(t)]
+              tags = [t for t in tags if run(["git", "merge-base", "--is-ancestor", t, "HEAD"], check=False).returncode == 0]
+              if not tags:
+                  return None
+              return max(tags, key=lambda t: tuple(int(n) for n in pattern.fullmatch(t).groups()))
+
+
+          def audit(tree):
+              """Advisories on runtime dependencies in the lockfile under tree."""
+              command = ["npm", "audit", "--omit=dev", "--package-lock-only", "--json"]
+              if WORKSPACE:
+                  command += ["--workspace", WORKSPACE]
+              result = run(command, cwd=tree / LOCK_DIR, check=False)
+              try:
+                  data = json.loads(result.stdout)
+              except ValueError:
+                  raise RuntimeError(f"npm audit gave no JSON: {result.stderr.strip()[-400:]}")
+              if "error" in data:
+                  raise RuntimeError(f"npm audit failed: {json.dumps(data['error'])[:400]}")
+              found = {}
+              for package, entry in (data.get("vulnerabilities") or {}).items():
+                  for via in entry.get("via") or []:
+                      if not isinstance(via, dict):
+                          continue
+                      url = via.get("url") or str(via.get("source"))
+                      found[(via.get("name") or package, url)] = {
+                          "name": via.get("name") or package,
+                          "url": url,
+                          "id": url.rstrip("/").rsplit("/", 1)[-1],
+                          "title": (via.get("title") or "").strip(),
+                          "severity": via.get("severity") or "unknown",
+                          "fix": entry.get("fixAvailable") is not False,
+                      }
+              return found
+
+
+          def line(advisory):
+              return (f"`{advisory['name']}`: {advisory['title']} "
+                      f"({advisory['severity']}, [{advisory['id']}]({advisory['url']}))")
+
+
+          def unreleased(tag):
+              """Commits since the tag that are not Dependabot, this workflow, or docs and workflows only."""
+              blocking = []
+              for row in out("git", "log", "--format=%H%x09%ae%x09%s", f"{tag}..HEAD").splitlines():
+                  sha, email, subject = row.split("\t", 2)
+                  if email in BOTS:
+                      continue
+                  files = out("git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", sha).splitlines()
+                  if files and all(any(fnmatch.fnmatch(f, p) for p in SAFE) for f in files):
+                      continue
+                  blocking.append(f"{sha[:7]} {subject}")
+              return blocking
+
+
+          def version_of(text):
+              return json.loads(text)["version"]
+
+
+          # Changes -----------------------------------------------------------------------------
+
+          def write_keeping_newlines(path, original, text):
+              if "\r\n" in original:
+                  text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+              path.write_text(text, encoding="utf-8", newline="")
+
+
+          def bump(old, new):
+              manifest = ROOT / DIR / "package.json"
+              original = manifest.read_text(encoding="utf-8")
+              text, count = re.subn(r'("version"\s*:\s*")' + re.escape(old) + '"', r"\g<1>" + new + '"', original, count=1)
+              if count != 1:
+                  raise RuntimeError(f"version {old} not found in {manifest}")
+              write_keeping_newlines(manifest, original, text)
+
+              lockfile = ROOT / LOCK_DIR / "package-lock.json"
+              original = lockfile.read_text(encoding="utf-8")
+              data = json.loads(original)
+              plain = original.replace("\r\n", "\n")
+              if json.dumps(data, indent=2, ensure_ascii=False) + "\n" != plain:
+                  raise RuntimeError(f"{lockfile} is not in npm's own layout; release it by hand")
+              entry = data["packages"]["" if not WORKSPACE else WORKSPACE]
+              entry["version"] = new
+              if not WORKSPACE:
+                  data["version"] = new
+              write_keeping_newlines(lockfile, original, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+          def changelog(new, fixed):
+              path = ROOT / DIR / "CHANGELOG.md"
+              if not path.exists():
+                  raise RuntimeError(f"{path} does not exist")
+              original = path.read_text(encoding="utf-8")
+              lines = original.replace("\r\n", "\n").split("\n")
+              today = datetime.datetime.now(zoneinfo.ZoneInfo("Europe/Amsterdam")).date().isoformat()
+              if DUTCH:
+                  lead = ("- **Beveiligingsfixes in pakketten die met de app meegaan, automatisch uitgebracht.** "
+                          "Verder is er niets veranderd.")
+              else:
+                  lead = ("- **Security fixes in packages that ship with the app, released automatically.** "
+                          "Nothing else changed.")
+              section = [f"## [{new}] - {today}", "", "### Security", "", lead]
+              section += [f"  - {line(a)}" for a in fixed]
+              at = next((i for i, l in enumerate(lines) if re.match(r"##\s+\[?unreleased\]?\s*$", l, re.I)), None)
+              if at is not None:
+                  lines[at + 1:at + 1] = [""] + section
+              else:
+                  first = next((i for i, l in enumerate(lines) if l.startswith("## ")), len(lines))
+                  lines[first:first] = section + [""]
+              write_keeping_newlines(path, original, "\n".join(lines))
+
+
+          def wrangler(*args):
+              lock = json.loads((ROOT / LOCK_DIR / "package-lock.json").read_text(encoding="utf-8"))
+              version = lock.get("packages", {}).get("node_modules/wrangler", {}).get("version", "4")
+              return run(["npx", "--yes", f"wrangler@{version}", *args, "--config", CONFIG], cwd=ROOT / DIR,
+                         check=False, env={"CI": "1", "WRANGLER_SEND_METRICS": "false"})
+
+
+          def live_version():
+              result = wrangler("deployments", "status", "--json")
+              text = result.stdout
+              try:
+                  data = json.loads(text[text.index("{"):])
+                  return max(data["versions"], key=lambda v: v.get("percentage", 0))["version_id"]
+              except (ValueError, KeyError):
+                  raise RuntimeError(f"could not read the live Worker version: {(result.stderr or text).strip()[-300:]}")
+
+
+          def tag_exists(tag):
+              refs = json.loads(out("gh", "api", f"repos/{REPO}/git/matching-refs/tags/{tag}"))
+              return any(ref["ref"] == f"refs/tags/{tag}" for ref in refs)
+
+
+          def follow_deploy(sha):
+              started = time.time()
+              since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=30)
+              run(["gh", "workflow", "run", DEPLOY, "--repo", REPO, "--ref", BRANCH])
+              run_id = None
+              while run_id is None and time.time() - started < 180:
+                  time.sleep(10)
+                  runs = json.loads(out("gh", "run", "list", "--repo", REPO, "--workflow", DEPLOY, "--event",
+                                        "workflow_dispatch", "--limit", "10", "--json", "databaseId,headSha,createdAt"))
+                  run_id = next((r["databaseId"] for r in runs
+                                 if r["headSha"] == sha
+                                 and datetime.datetime.fromisoformat(r["createdAt"].replace("Z", "+00:00")) >= since), None)
+              if run_id is None:
+                  raise RuntimeError(f"{DEPLOY} did not start a run for {sha[:7]}")
+              url = f"{E['GITHUB_SERVER_URL']}/{REPO}/actions/runs/{run_id}"
+              log(f"Deploy run: {url}")
+              while time.time() - started < 45 * 60:
+                  time.sleep(20)
+                  view = json.loads(out("gh", "run", "view", str(run_id), "--repo", REPO, "--json", "status,conclusion"))
+                  if view["status"] == "completed":
+                      return view["conclusion"], url
+              return "timed_out", url
+
+
+          def answers(url):
+              try:
+                  request = urllib.request.Request(url, method="GET", headers={"User-Agent": "security-release"})
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      return response.status < 500
+              except urllib.error.HTTPError as error:
+                  return error.code < 500
+              except Exception:
+                  return False
+
+
+          # Run ---------------------------------------------------------------------------------
+
+          def main():
+              tag = last_tag()
+              if tag is None:
+                  log(f"No release tag {PREFIX}x.y.z yet: nothing to compare with.")
+                  return
+              head_manifest = (ROOT / DIR / "package.json").read_text(encoding="utf-8")
+              head_version = version_of(head_manifest)
+              tag_version = tag[len(PREFIX):]
+              log(f"Last release {tag}; {BRANCH} has version {head_version}.")
+
+              tree = TMP / "at-tag"
+              run(["git", "worktree", "add", "--detach", str(tree), tag])
+              before = audit(tree)
+              now = audit(ROOT)
+              fixed = sorted((a for k, a in before.items() if k not in now),
+                             key=lambda a: (-SEVERITY.get(a["severity"], 0), a["name"]))
+              nofix = sorted((a for a in now.values() if not a["fix"] and SEVERITY.get(a["severity"], 0) >= 3),
+                             key=lambda a: a["name"])
+              log(f"Runtime advisories: {len(before)} in {tag}, {len(now)} on {BRANCH}, {len(fixed)} fixed since.")
+              resolve(T_ERROR, "De beveiligingscheck draait weer.")
+
+              if nofix:
+                  report(T_NOFIX,
+                         "**Een pakket dat met de app meegaat heeft een ernstige kwetsbaarheid waarvoor nog geen "
+                         "oplossing bestaat.** Dependabot kan niets aanbieden. Kijk of de functie het pakket "
+                         "echt nodig heeft, of wacht op een fix.\n\n" + "\n".join(f"- {line(a)}" for a in nofix),
+                         key_of(*(a["url"] for a in nofix)))
+              else:
+                  resolve(T_NOFIX, "Geen ernstige kwetsbaarheid zonder oplossing meer in de pakketten van de app.")
+
+              pending = head_version != tag_version
+              if not fixed and not pending:
+                  for title in (T_WAIT, T_FAILED, T_ERROR):
+                      resolve(title, f"Alle beveiligingsfixes staan live (laatste release {tag}).")
+                  log("Nothing to release.")
+                  return
+              if not fixed:
+                  resolve(T_WAIT, "Er wacht geen beveiligingsfix meer.")
+                  log(f"Version {head_version} on {BRANCH} is not released yet, but it fixes no advisory in "
+                      "the shipped packages: that release stays with the owner.")
+                  return
+
+              listing = "\n".join(f"- {line(a)}" for a in fixed)
+              blocking = unreleased(tag)
+              if blocking:
+                  report(T_WAIT,
+                         f"**Een beveiligingsfix voor de app staat op `{BRANCH}` maar nog niet live**, en er "
+                         f"staat sinds {tag} ook ander werk klaar dat jouw go nodig heeft. Breng een release "
+                         "uit zoals altijd; die neemt de fix mee.\n\nOpgelost sinds de laatste release:\n"
+                         f"{listing}\n\nNog niet uitgebracht werk:\n" + "\n".join(f"- {b}" for b in blocking),
+                         key_of(*(a["url"] for a in fixed)))
+                  return
+              if pending and open_issue(T_FAILED) is not None:
+                  log(f"An earlier automatic release of {head_version} failed and its issue is still open.")
+                  return
+              if not E.get("CLOUDFLARE_API_TOKEN"):
+                  report(T_WAIT,
+                         "**Een beveiligingsfix wacht, maar het secret `CLOUDFLARE_API_TOKEN` ontbreekt voor deze "
+                         "workflow.** Zonder dat secret kan de automatisering niet veilig terugzetten, dus brengt "
+                         f"ze niets uit.\n\n{listing}", key_of("token", *(a["url"] for a in fixed)))
+                  return
+              if run(["gh", "workflow", "view", DEPLOY, "--repo", REPO], check=False).returncode != 0:
+                  report(T_WAIT,
+                         f"**Een beveiligingsfix wacht, maar de workflow `{DEPLOY}` bestaat niet.** Breng de "
+                         f"release met de hand uit.\n\n{listing}", key_of("deploy", *(a["url"] for a in fixed)))
+                  return
+
+              if pending:
+                  new = head_version
+                  log(f"Version {new} is already on {BRANCH} from an earlier automatic run; releasing it.")
+              else:
+                  major, minor, patch = (int(n) for n in tag_version.split("."))
+                  new = f"{major}.{minor}.{patch + 1}"
+              release_tag = f"{PREFIX}{new}"
+              log(f"Release {release_tag} for:\n{listing}")
+              if DRY:
+                  log("Dry run: no commit, no deploy.")
+                  return
+
+              before_version = live_version()
+              log(f"Live Worker version before the release: {before_version}")
+
+              if not pending:
+                  bump(tag_version, new)
+                  changelog(new, fixed)
+                  paths = [str(pathlib.Path(DIR) / "package.json"), str(pathlib.Path(LOCK_DIR) / "package-lock.json"),
+                           str(pathlib.Path(DIR) / "CHANGELOG.md")]
+                  run(["git", "add", "--", *paths])
+                  run(["git", "-c", "user.name=github-actions[bot]",
+                       "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                       "commit", "-m", f"Release {release_tag}: security fixes in shipped packages",
+                       "-m", f"Automatic security release (jrhimself/platform security-release.yml).\n\n{RUN_URL}"])
+                  auth = base64.b64encode(f"x-access-token:{E['GH_TOKEN']}".encode()).decode()
+                  run(["git", "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}",
+                       "push", "origin", f"HEAD:refs/heads/{BRANCH}"])
+              sha = out("git", "rev-parse", "HEAD")
+              log(f"Releasing {sha[:7]}.")
+
+              conclusion, deploy_url = follow_deploy(sha)
+              if conclusion == "success" and tag_exists(release_tag):
+                  for title in (T_WAIT, T_FAILED, T_ERROR):
+                      resolve(title, f"Opgelost: {release_tag} staat live ({deploy_url}).")
+                  log(f"{release_tag} is live.")
+                  return
+
+              try:
+                  after_version = live_version()
+              except RuntimeError as error:
+                  log(f"Could not read the live version after the deploy: {error}")
+                  after_version = None
+              rolled = "Productie was niet veranderd, dus er was niets terug te zetten."
+              if conclusion != "success" and after_version != before_version:
+                  back = wrangler("rollback", before_version, "--message",
+                                  f"Automatic rollback: {release_tag} failed", "--yes")
+                  if back.returncode == 0:
+                      rolled = f"Productie is teruggezet naar de versie van daarvoor (`{before_version}`)."
+                      if PROD_URL:
+                          rolled += " De site antwoordt weer." if answers(PROD_URL) else \
+                              " **Let op: de site antwoordt na het terugzetten nog niet goed.**"
+                  else:
+                      rolled = ("**Terugzetten lukte niet.** Draai `npx wrangler rollback` zelf. "
+                                f"`{(back.stderr or back.stdout).strip()[-300:]}`")
+              elif conclusion == "success":
+                  rolled = (f"De deploy was groen, maar de tag `{release_tag}` bestaat niet. Kijk in de run of het "
+                            "deploy-token ontbrak.")
+              report(T_FAILED,
+                     f"**De automatische release {release_tag} is niet gelukt** ({conclusion}, [deploy-run]({deploy_url})). "
+                     f"{rolled}\n\nDe versie {new} staat op `{BRANCH}`; zolang dit issue open is, probeert de "
+                     "automatisering het niet opnieuw. Los de oorzaak op en breng hem uit met Deploy prod, of "
+                     f"sluit dit issue om het opnieuw te laten proberen.\n\nDe fixes:\n{listing}",
+                     key_of("failed", sha))
+              sys.exit(1)
+
+
+          try:
+              main()
+          except SystemExit:
+              raise
+          except Exception as error:
+              log(f"Error: {error}")
+              try:
+                  report(T_ERROR, f"**De beveiligingscheck liep vast.** `{str(error)[:500]}`", key_of("error", str(error)[:200]))
+              except Exception as inner:
+                  log(f"Could not open an issue: {inner}")
+              sys.exit(1)
+          PY

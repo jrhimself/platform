@@ -6,6 +6,13 @@ This repository has no version numbers: a merge to `main` is the release and cal
 
 ## [Unreleased]
 
+## [2026-12-04]
+
+### Added
+
+- **Dependabot pull requests with only patch and minor updates merge by themselves once every check is green.** `dependabot-automerge.yml` reads the update types from Dependabot's commit message, waits for the caller's check workflows, and merges with a squash. A major update, a red check or a foreign commit gets the label `handwerk` and one comment instead. Caller: `examples/dependabot-automerge.yml`.
+- **A security fix in a package that ships with the app goes live by itself.** `security-release.yml` compares the runtime advisories of the last release tag with the default branch; when a fix is waiting and nothing but Dependabot, docs or workflows changed since the tag, it raises the patch version, writes the `CHANGELOG.md` section, starts the caller's Deploy prod and rolls the Worker back if that deploy fails. What it cannot do becomes an issue with the label `handwerk`. Caller: `examples/security-release.yml`.
+
 ## [2026-10-31]
 
 ### Added

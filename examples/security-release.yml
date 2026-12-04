@@ -1,0 +1,49 @@
+# Puts a security fix in a package that ships with the application into production by itself, as a
+# patch release, when nothing else is waiting for a release. Copy to
+# .github/workflows/security-release.yml next to deploy-prod.yml (which needs workflow_dispatch).
+# Everything it cannot do by itself becomes an issue with the label `handwerk`.
+# See the README, "security-release.yml".
+name: Security release
+
+on:
+  # After dependabot-automerge.yml merged something (a merge with GITHUB_TOKEN starts no push).
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only decide and report, change nothing
+        required: false
+        type: boolean
+        default: false
+  # A person merged a change to the lockfile.
+  push:
+    branches: [main]
+    paths: [package-lock.json]
+  # After every production release, so an issue about a waiting fix closes by itself. The reusable
+  # workflow checks out the default branch only and runs nothing from a pull request.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Deploy prod]
+    types: [completed]
+  # Every Monday, for an advisory published after its fix was already merged.
+  schedule:
+    - cron: "0 11 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: security-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: jrhimself/platform/.github/workflows/security-release.yml@v1
+    permissions:
+      actions: write
+      contents: write
+      issues: write
+    with:
+      cloudflare-account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      prod-url: ${{ vars.PROD_URL }}
+      changelog-language: en
+      dry-run: ${{ inputs.dry-run == true }}
+    secrets:
+      cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}

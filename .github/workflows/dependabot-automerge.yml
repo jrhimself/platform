@@ -1,0 +1,298 @@
+name: Dependabot automerge
+
+# Reusable. Merges a Dependabot pull request by itself once every check on it is green, when every
+# update in it is a patch or a minor version. Anything else waits for a person: a major update, a
+# red check, a commit by someone other than Dependabot, an update whose kind cannot be read, or a
+# merge that GitHub refuses. That pull request gets the label `handwerk` and one comment that says
+# why, which notifies the owner.
+#
+# The caller runs on `workflow_run` of its own check workflows (see examples/dependabot-automerge.yml),
+# so this job runs on the default branch with a token that may merge. It never checks out, builds or
+# runs the code of the pull request: it only reads the pull request, its commits and its checks
+# through the API.
+#
+# A merge made with GITHUB_TOKEN starts no `push` workflow. When something has to happen after the
+# merge (the security release, or the deploy where a merge is the release), name that workflow in
+# `dispatch-after-merge`; `workflow_dispatch` is the one event GITHUB_TOKEN may start.
+
+on:
+  workflow_call:
+    inputs:
+      workflows:
+        description: "Comma-separated names of the caller's check workflows (their `name:`), for example `CI,Security`. Each needs a successful run on the head commit of the pull request."
+        required: true
+        type: string
+      pull-request:
+        description: "Number of the pull request, for a run by hand. Empty: the pull request of the workflow_run that started the caller."
+        required: false
+        type: string
+        default: ""
+      dispatch-after-merge:
+        description: "Optional workflow file in the caller repository to start on the default branch after a merge, for example `security-release.yml`."
+        required: false
+        type: string
+        default: ""
+      dry-run:
+        description: "Decide and report, but do not merge, label, comment or start anything."
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  automerge:
+    name: automerge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # read the check runs of the pull request, start dispatch-after-merge
+      checks: read
+      contents: write # merge
+      issues: write # label and comment on the pull request
+      pull-requests: write
+      statuses: read
+    steps:
+      - name: Decide and merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REQUIRED_WORKFLOWS: ${{ inputs.workflows }}
+          PR_INPUT: ${{ inputs.pull-request }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          DISPATCH: ${{ inputs.dispatch-after-merge }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          REPO = os.environ["REPO"]
+          OWNER = REPO.split("/")[0]
+          DEFAULT_BRANCH = os.environ.get("DEFAULT_BRANCH") or "main"
+          DRY = os.environ.get("DRY_RUN") == "true"
+          BOT = "dependabot[bot]"
+          LABEL = "handwerk"
+          SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY")
+          state = {"number": None}
+
+
+          def log(text):
+              print(text)
+              if SUMMARY:
+                  with open(SUMMARY, "a", encoding="utf-8") as handle:
+                      handle.write(text + "\n\n")
+
+
+          def gh(args, payload=None, check=True):
+              result = subprocess.run(
+                  ["gh", *args],
+                  input=json.dumps(payload) if payload is not None else None,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              if check and result.returncode != 0:
+                  raise RuntimeError(f"gh {' '.join(args[:3])}: {result.stderr.strip()[:500]}")
+              return result
+
+
+          def api(path):
+              return json.loads(gh(["api", path]).stdout or "null")
+
+
+          def post(method, path, payload, check=True):
+              return gh(["api", "-X", method, path, "--input", "-"], payload, check)
+
+
+          def done(text):
+              log(text)
+              sys.exit(0)
+
+
+          def comment_once(number, key, text):
+              marker = f"<!-- dependabot-automerge:{key} -->"
+              comments = api(f"repos/{REPO}/issues/{number}/comments?per_page=100")
+              if any(marker in (item.get("body") or "") for item in comments):
+                  return
+              post("POST", f"repos/{REPO}/issues/{number}/comments", {"body": f"{marker}\n{text}"})
+
+
+          def needs_person(number, key, reason):
+              log(f"Needs a person: {reason}")
+              if DRY:
+                  sys.exit(0)
+              gh(
+                  ["label", "create", LABEL, "--repo", REPO, "--color", "D93F0B",
+                   "--description", "Wacht op Joey: de automatisering kon dit niet zelf"],
+                  check=False,
+              )
+              post("POST", f"repos/{REPO}/issues/{number}/labels", {"labels": [LABEL]}, check=False)
+              comment_once(
+                  number,
+                  key,
+                  "**Deze update merget niet vanzelf.** " + reason + "\n\n"
+                  "Dependabot-updates met alleen patch- en minor-versies en groene checks merget de "
+                  "automatisering zelf. Deze kijk je zelf na: merge of sluit hem.",
+              )
+              sys.exit(0)
+
+
+          def semver_kind(old, new):
+              a = re.match(r"v?(\d+)\.(\d+)\.(\d+)", old or "")
+              b = re.match(r"v?(\d+)\.(\d+)\.(\d+)", new or "")
+              if not a or not b:
+                  return None
+              if a.group(1) != b.group(1):
+                  return "major"
+              if a.group(2) != b.group(2):
+                  return "minor"
+              return "patch"
+
+
+          def updates(commits, title):
+              """(name, kind) for every dependency in the Dependabot metadata of the commits."""
+              found = []
+              for commit in commits:
+                  message = commit["commit"]["message"].replace("\r\n", "\n")
+                  block = re.search(r"^updated-dependencies:\n(.*?)^\.\.\.$", message, re.M | re.S)
+                  if not block:
+                      continue
+                  for item in re.split(r"^- ", block.group(1), flags=re.M)[1:]:
+                      name = re.search(r"dependency-name:\s*\"?([^\"\n]+)\"?", item)
+                      kind = re.search(r"update-type:\s*version-update:semver-(major|minor|patch)", item)
+                      found.append([name.group(1).strip() if name else "?", kind.group(1) if kind else None])
+              # A security update of an indirect dependency carries no update-type: read the title.
+              if len(found) == 1 and found[0][1] is None:
+                  versions = re.search(r"\bfrom (\S+) to (\S+)", title)
+                  if versions:
+                      found[0][1] = semver_kind(versions.group(1), versions.group(2))
+              return found
+
+
+          def main():
+              number = os.environ.get("PR_INPUT", "").strip()
+              if not number:
+                  branch = os.environ.get("RUN_BRANCH", "")
+                  if not branch.startswith("dependabot/"):
+                      done("Not a Dependabot branch.")
+                  pulls = api(f"repos/{REPO}/pulls?state=open&head={OWNER}:{branch}&per_page=10")
+                  if not pulls:
+                      done(f"No open pull request for {branch}.")
+                  number = str(pulls[0]["number"])
+              state["number"] = number
+
+              pull = api(f"repos/{REPO}/pulls/{number}")
+              if pull["user"]["login"] != BOT:
+                  done(f"#{number} is not by Dependabot.")
+              if pull["state"] != "open" or pull.get("draft"):
+                  done(f"#{number} is not an open pull request.")
+              if pull["base"]["ref"] != DEFAULT_BRANCH:
+                  done(f"#{number} does not target {DEFAULT_BRANCH}.")
+              sha = pull["head"]["sha"]
+              run_sha = os.environ.get("RUN_SHA", "")
+              if run_sha and run_sha != sha:
+                  done(f"#{number} has a newer commit; the checks on that commit decide.")
+              log(f"#{number} {pull['title']} at {sha[:7]}")
+
+              commits = api(f"repos/{REPO}/pulls/{number}/commits?per_page=100")
+              foreign = [c["sha"][:7] for c in commits if (c.get("author") or {}).get("login") != BOT]
+              if foreign:
+                  needs_person(number, "foreign",
+                               f"Er staan commits op van iemand anders dan Dependabot ({', '.join(foreign)}).")
+
+              found = updates(commits, pull["title"])
+              if not found:
+                  needs_person(number, "unknown", "Uit de pull request is niet te lezen welke updates erin zitten.")
+              majors = [name for name, kind in found if kind == "major"]
+              if majors:
+                  needs_person(number, "major",
+                               f"Er zit een major-update in (`{'`, `'.join(majors)}`). Die kan iets breken, "
+                               "dus die merge je zelf na het lezen van de release notes.")
+              unknown = [name for name, kind in found if kind is None]
+              if unknown:
+                  needs_person(number, "unknown",
+                               f"Van `{'`, `'.join(unknown)}` is niet te lezen of het een patch, minor of major is.")
+              log("Updates: " + ", ".join(f"{name} ({kind})" for name, kind in found))
+
+              required = [name.strip() for name in os.environ["REQUIRED_WORKFLOWS"].split(",") if name.strip()]
+              runs = api(f"repos/{REPO}/actions/runs?head_sha={sha}&per_page=100")["workflow_runs"]
+              latest = {}
+              for run in runs:
+                  if run["event"] != "pull_request":
+                      continue
+                  if run["name"] not in latest or run["id"] > latest[run["name"]]["id"]:
+                      latest[run["name"]] = run
+              waiting, red = [], []
+              for name in required:
+                  if name not in latest:
+                      waiting.append(name)
+              for name, run in latest.items():
+                  if run["status"] != "completed" or run["conclusion"] in ("cancelled", "skipped"):
+                      waiting.append(name)
+                  elif run["conclusion"] != "success":
+                      red.append(f"{name} ({run['conclusion']})")
+              for check in api(f"repos/{REPO}/commits/{sha}/check-runs?per_page=100")["check_runs"]:
+                  if check["status"] != "completed" or check["conclusion"] == "cancelled":
+                      waiting.append(check["name"])
+                  elif check["conclusion"] not in ("success", "skipped", "neutral"):
+                      red.append(f"{check['name']} ({check['conclusion']})")
+              status = api(f"repos/{REPO}/commits/{sha}/status")
+              if status.get("total_count"):
+                  if status["state"] == "pending":
+                      waiting.append("commit status")
+                  elif status["state"] != "success":
+                      red.append(f"commit status ({status['state']})")
+              if red:
+                  needs_person(number, f"red:{sha}",
+                               f"Een check is rood: {', '.join(sorted(set(red)))}. Kijk in de run wat er misgaat.")
+              if waiting:
+                  done(f"Waiting for {', '.join(sorted(set(waiting)))}.")
+              if pull.get("mergeable") is False:
+                  done("GitHub reports a conflict; Dependabot rebases the pull request by itself.")
+
+              if DRY:
+                  done(f"Dry run: #{number} would be merged.")
+              merged = post(
+                  "PUT",
+                  f"repos/{REPO}/pulls/{number}/merge",
+                  {"merge_method": "squash", "sha": sha, "commit_title": f"{pull['title']} (#{number})"},
+                  check=False,
+              )
+              if merged.returncode != 0:
+                  if api(f"repos/{REPO}/pulls/{number}").get("merged"):
+                      done(f"#{number} was merged already.")
+                  needs_person(number, f"merge:{sha}",
+                               f"GitHub weigerde de merge: `{merged.stderr.strip()[:300]}`.")
+              log(f"Merged #{number}.")
+
+              workflow = os.environ.get("DISPATCH", "").strip()
+              if workflow:
+                  started = gh(["workflow", "run", workflow, "--repo", REPO, "--ref", DEFAULT_BRANCH], check=False)
+                  if started.returncode != 0:
+                      comment_once(number, f"dispatch:{sha}",
+                                   f"**Gemerged, maar `{workflow}` starten lukte niet.** "
+                                   f"`{started.stderr.strip()[:300]}`. Start hem zelf op `{DEFAULT_BRANCH}`.")
+                      sys.exit(1)
+                  log(f"Started {workflow} on {DEFAULT_BRANCH}.")
+
+
+          try:
+              main()
+          except SystemExit:
+              raise
+          except Exception as error:  # report on the pull request, so a failure is not silent
+              log(f"Error: {error}")
+              if state["number"] and not DRY:
+                  try:
+                      comment_once(state["number"], "error",
+                                   f"**De automatische merge liep vast.** `{str(error)[:300]}`")
+                  except Exception:
+                      pass
+              sys.exit(1)
+          PY
