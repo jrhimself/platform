@@ -30,11 +30,14 @@ How an application repository puts these workflows together. GitHub bills every 
 | Security | `pull_request`, every Monday | `security.yml` | [`examples/private-caller.yml`](examples/private-caller.yml) |
 | Deploy test | `push` to `main`, or by hand for a branch | Deploy, smoke check, then `zap-baseline.yml` after a deploy of `main` | [`examples/deploy-test.yml`](examples/deploy-test.yml) |
 | Deploy prod | tag `v*`, or by hand on `main` | Tests and build once more, deploy, smoke check, then the tag and the release | [`examples/deploy-prod.yml`](examples/deploy-prod.yml) |
+| Dependabot automerge | `workflow_run` of the check workflows | `dependabot-automerge.yml`: merges a Dependabot pull request with only patch and minor updates once every check is green | [`examples/dependabot-automerge.yml`](examples/dependabot-automerge.yml) |
+| Security release | after an automerge, a lockfile change on `main`, every Deploy prod, every Monday | `security-release.yml`: a fix in a package that ships goes to production as a patch release, with a rollback when the deploy fails | [`examples/security-release.yml`](examples/security-release.yml) |
 
 - **A merge deploys, it does not check again.** The pull request already checked that code. Test always shows what the next release will be.
 - **Only docs changed.** `check` compares the merge commit with its base (`fetch-depth: 2`) and reports green within seconds when only Markdown or `docs/` changed; `e2e` is then skipped. Decide this in the job, not with `paths-ignore`: a required check whose workflow never starts blocks the merge.
 - **Smoke check after every deploy.** [`templates/smoke.sh`](templates/smoke.sh) sends a few requests and fails on an unexpected status or a missing text. In Deploy prod it runs before the tag and the release, so a version that does not answer is not recorded as released.
 - **Releasing by hand.** Deploy prod started by hand reads the version from `package.json`, stops when that tag exists, and creates the tag with `gh release create --target` after the deploy. A tag made with `GITHUB_TOKEN` starts no new workflow run, so it does not deploy twice. This suits an agent session that may start workflows but cannot push tags.
+- **Dependencies keep themselves current.** Dependabot opens the pull requests, `dependabot-automerge.yml` merges the safe ones, and `security-release.yml` releases a merged fix for a shipped package. A person only sees what needs a decision: an issue or a pull request with the label `handwerk`.
 - **No hostnames in the repository.** The deploy examples read the site from repository variables (`TEST_URL`, `PROD_URL`). The deploy command is the application's own; the examples use Wrangler.
 
 ## security.yml
@@ -151,6 +154,55 @@ There is no npm cache. `npm ci` runs on every job, which keeps fork and Dependab
 
 Medium, low, and informational alerts do not fail the job. The URL is an input so nothing about a deployed application is stored here. Dispatch it with a URL, or pass a preview URL from a deploy job. Do not commit the URL.
 
+## dependabot-automerge.yml
+
+[`.github/workflows/dependabot-automerge.yml`](.github/workflows/dependabot-automerge.yml) merges a Dependabot pull request by itself (squash) when all of these hold:
+
+- the pull request is by Dependabot, open, not a draft, and aims at the default branch;
+- every commit on it is by Dependabot;
+- every update in it is a patch or a minor version, read from the `updated-dependencies` block Dependabot writes in its commit message (a security update of an indirect dependency has no update type there; then the versions in the title decide);
+- each workflow named in `workflows` has a successful run on the head commit, and every other workflow run, check run and commit status on it is green, skipped or neutral.
+
+Anything else waits for a person. A major update, a red check, a commit by someone else, an update whose kind cannot be read, or a merge GitHub refuses gives the pull request the label `handwerk` and one comment that says why; that comment notifies the owner. A check that is still running, a cancelled run or a conflict ends the job quietly: the next finished run, or Dependabot's own rebase, starts it again.
+
+| Input | Default | Role |
+| --- | --- | --- |
+| `workflows` | required | The caller's check workflows by `name:`, comma-separated, for example `CI,Security`. |
+| `pull-request` | empty | A pull request number for a run by hand. Empty: the pull request of the `workflow_run`. |
+| `dispatch-after-merge` | empty | A workflow file in the caller to start on the default branch after a merge. |
+| `dry-run` | `false` | Decide and report only. |
+
+The caller runs on `workflow_run` of its check workflows, so the job runs on the default branch with a token that can merge, also for a Dependabot pull request. It never checks out, builds or runs the code of the pull request: it reads the pull request, its commits and its checks through the API. zizmor reports `workflow_run` as a dangerous trigger; the example caller suppresses that finding on its trigger line and says why. A merge with `GITHUB_TOKEN` starts no `push` workflow, which is why `dispatch-after-merge` exists: `workflow_dispatch` is the one event that token may start. A pull request that changes a workflow file may be refused for the missing `workflows` permission; it then gets `handwerk` like any other refusal.
+
+GitHub's own auto-merge does not fit a free private repository: without branch protection there are no required checks for it to wait for.
+
+## security-release.yml
+
+[`.github/workflows/security-release.yml`](.github/workflows/security-release.yml) puts a security fix in a package that ships with the application into production by itself, as a patch release:
+
+1. It compares the runtime dependencies (`npm audit --omit=dev --package-lock-only`) of the last release tag (`tag-prefix` plus `x.y.z`) with the default branch. An advisory the tag has and the branch no longer has is a fix that is not live yet. Development dependencies never ship and never start a release, so keep everything the application bundles in `dependencies`.
+2. It releases only when every commit since that tag is by Dependabot or by this workflow, or changes only Markdown, `docs/`, `.github/` or a pattern in `ignore-paths`. Other work on the branch needs the owner's go: the run opens the issue **Beveiligingsfix wacht op een release** instead, and the next normal release takes the fix along.
+3. It reads the live Worker version (`wrangler deployments status`), raises the patch version in `package.json` and `package-lock.json`, adds a `### Security` section to `CHANGELOG.md`, pushes that commit to the default branch and starts the caller's deploy workflow by hand. That workflow tests, deploys, runs its smoke check and creates the tag and the release, as for any release.
+4. When that run fails after production changed, it rolls the Worker back to the version from step 3 (`wrangler rollback`) and opens **Automatische beveiligingsrelease mislukt**. While that issue is open it does not try again. A release made of dependency updates has no database migration, so the code rollback is the whole rollback.
+
+It also opens **Kwetsbaarheid in de app zonder oplossing** for a high or critical advisory in a shipped package without any fixed version, and **Beveiligingscheck liep vast** when it errors. Every issue carries the label `handwerk` and closes by itself once its cause is gone, for example after the owner's own release.
+
+| Input | Default | Role |
+| --- | --- | --- |
+| `cloudflare-account-id` | required | Account of the Worker. |
+| `directory` | `.` | The `package.json` whose version is released, its `CHANGELOG.md` and the Worker config. |
+| `lockfile-directory` | `directory` | Where `package-lock.json` is. When it differs, `directory` is an npm workspace in it. |
+| `worker-config` | `wrangler.jsonc` | Production Wrangler config, relative to `directory`. |
+| `tag-prefix` | `v` | `v` for `v1.2.3`, `portaal-v` for `portaal-v1.2.3`. |
+| `deploy-workflow` | `deploy-prod.yml` | Needs `workflow_dispatch` and releases the version in `package.json`. |
+| `ignore-paths` | empty | Extra fnmatch patterns that do not count as unreleased work. |
+| `prod-url` | empty | Checked after a rollback. |
+| `changelog-language` | `en` | `en` or `nl`. |
+| `node-version` | `22` | |
+| `dry-run` | `false` | Decide and report only: no commit, deploy, rollback or issue. |
+
+The secret `cloudflare_api_token` is the caller's deploy token. Without it the workflow releases nothing, because it could not roll back. The commit is pushed with `GITHUB_TOKEN` straight to the default branch, which a free private repository allows; that push starts no workflow, and the deploy is started with `workflow_dispatch`.
+
 ## Dependabot template
 
 Copy [`templates/dependabot.yml`](templates/dependabot.yml) to `.github/dependabot.yml`.
@@ -158,7 +210,7 @@ Copy [`templates/dependabot.yml`](templates/dependabot.yml) to `.github/dependab
 - npm and `github-actions`
 - weekly, Monday, 06:00, `Europe/Amsterdam`
 - minor and patch updates grouped into one pull request per ecosystem
-- major updates left ungrouped
+- major updates left ungrouped, so `dependabot-automerge.yml` leaves them to a person
 - commit prefixes `deps` and `ci`
 
 Duplicate the npm block with another `directory` when a repository has more than one lockfile root. This repository does not install that file: there is no package manifest here, and a live npm entry would fail.

@@ -1,0 +1,56 @@
+# Merges a Dependabot pull request by itself once every check on it is green, when it holds only
+# patch and minor updates. Copy to .github/workflows/dependabot-automerge.yml, then:
+# - list the repository's own check workflows (their `name:`) under workflow_run.workflows and in
+#   `workflows` below, the same names in both places;
+# - set `dispatch-after-merge` to the workflow that has to follow a merge: security-release.yml
+#   for an application with a Deploy prod, the deploy workflow where a merge is the release, or
+#   leave it out.
+# A major update, a red check or anything unexpected gets the label `handwerk` and a comment.
+# See the README, "dependabot-automerge.yml".
+name: Dependabot automerge
+
+on:
+  # Runs on the default branch with a write token once a check workflow has finished. That is safe
+  # here: the reusable workflow reads the pull request through the API and never checks out or runs
+  # its code.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI, Security]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pull-request:
+        description: Number of the Dependabot pull request
+        required: true
+        type: string
+      dry-run:
+        description: Only decide, merge nothing
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.workflow_run.head_branch || inputs.pull-request }}
+  cancel-in-progress: false
+
+jobs:
+  automerge:
+    # Every other pull request skips the job, which costs no Actions minutes.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
+    uses: jrhimself/platform/.github/workflows/dependabot-automerge.yml@v1
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
+    with:
+      workflows: CI,Security
+      pull-request: ${{ inputs.pull-request }}
+      dispatch-after-merge: security-release.yml
+      dry-run: ${{ inputs.dry-run == true }}
