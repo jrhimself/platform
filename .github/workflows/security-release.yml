@@ -19,7 +19,9 @@ name: Security release
 #
 # Everything this workflow cannot do by itself becomes an issue with the label `handwerk`: a fix
 # waiting behind other work, a failed release, a high or critical advisory in a shipped package
-# without any fix, or an error in this workflow. An issue closes by itself once the cause is gone.
+# without any fix, or an error in this workflow. The issue is assigned to the owner (input
+# `assignee`), because only the assignment makes GitHub mail them: an issue opened by a bot reaches
+# nobody who does not watch the repository. An issue closes by itself once the cause is gone.
 
 on:
   workflow_call:
@@ -73,6 +75,11 @@ on:
         required: false
         type: string
         default: "22"
+      assignee:
+        description: "GitHub login that every `handwerk` issue is assigned to, so GitHub mails them. Empty: the owner of the repository when that is a user account."
+        required: false
+        type: string
+        default: ""
       dry-run:
         description: "Decide and report, but change nothing: no commit, deploy, rollback or issue."
         required: false
@@ -93,7 +100,7 @@ jobs:
     permissions:
       actions: write # start the deploy workflow and follow its run
       contents: write # push the version commit, read tags
-      issues: write # report what needs a person
+      issues: write # report what needs a person, and assign it to them
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,6 +130,7 @@ jobs:
           PROD_URL: ${{ inputs.prod-url }}
           LANGUAGE: ${{ inputs.changelog-language }}
           DRY_RUN: ${{ inputs.dry-run }}
+          ASSIGNEE: ${{ inputs.assignee }}
         run: |
           python3 - <<'PY'
           import base64
@@ -164,6 +172,7 @@ jobs:
           }
           SAFE = ["*.md", "docs/*", ".github/*"] + E.get("IGNORE_PATHS", "").split()
           SEVERITY = {"critical": 4, "high": 3, "moderate": 2, "low": 1, "info": 0}
+          state = {}
 
           T_WAIT = "Beveiligingsfix wacht op een release"
           T_FAILED = "Automatische beveiligingsrelease mislukt"
@@ -195,6 +204,34 @@ jobs:
 
           # Issues ------------------------------------------------------------------------------
 
+          def assignee():
+              """Login that gets every handwerk item assigned: the input, else a user that owns the repository."""
+              if "login" not in state:
+                  login = (os.environ.get("ASSIGNEE") or "").strip().lstrip("@")
+                  if not login:
+                      owner = REPO.split("/")[0]
+                      kind = subprocess.run(["gh", "api", f"users/{owner}", "--jq", ".type"], capture_output=True,
+                                            text=True, encoding="utf-8").stdout.strip()
+                      login = owner if kind == "User" else ""
+                  state["login"] = login
+              return state["login"]
+
+
+          def assign(number):
+              """Assign the issue or pull request, so GitHub notifies the person by mail. Never fails the run."""
+              login = assignee()
+              if not login:
+                  return
+              result = subprocess.run(
+                  ["gh", "api", "-X", "POST", f"repos/{REPO}/issues/{number}/assignees", "--input", "-",
+                   "--jq", "[.assignees[].login] | join(\",\")"],
+                  input=json.dumps({"assignees": [login]}), capture_output=True, text=True, encoding="utf-8",
+              )
+              if result.returncode != 0 or login.lower() not in result.stdout.lower().split(","):
+                  print(f"::warning::#{number} could not be assigned to {login}: "
+                        f"{(result.stderr or result.stdout).strip()[:300]}")
+
+
           def open_issue(title):
               found = json.loads(out("gh", "issue", "list", "--repo", REPO, "--state", "open", "--label", LABEL,
                                      "--limit", "100", "--json", "number,title"))
@@ -212,10 +249,12 @@ jobs:
                    "--description", "Wacht op Joey: de automatisering kon dit niet zelf"], check=False)
               number = open_issue(title)
               if number is None:
-                  run(["gh", "issue", "create", "--repo", REPO, "--title", title, "--label", LABEL,
-                       "--body-file", "-"], stdin=text)
+                  url = out("gh", "issue", "create", "--repo", REPO, "--title", title, "--label", LABEL,
+                            "--body-file", "-", stdin=text)
+                  assign(url.rstrip("/").rsplit("/", 1)[-1])
                   log(f"Issue opened: {title}")
                   return
+              assign(number)
               seen = json.loads(out("gh", "issue", "view", str(number), "--repo", REPO, "--json", "body,comments"))
               if marker in seen["body"] or any(marker in c["body"] for c in seen["comments"]):
                   return

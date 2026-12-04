@@ -163,13 +163,14 @@ Medium, low, and informational alerts do not fail the job. The URL is an input s
 - every update in it is a patch or a minor version, read from the `updated-dependencies` block Dependabot writes in its commit message (a security update of an indirect dependency has no update type there; then the versions in the title decide);
 - each workflow named in `workflows` has a successful run on the head commit, and every other workflow run, check run and commit status on it is green, skipped or neutral.
 
-Anything else waits for a person. A major update, a red check, a commit by someone else, an update whose kind cannot be read, or a merge GitHub refuses gives the pull request the label `handwerk` and one comment that says why; that comment notifies the owner. A check that is still running, a cancelled run or a conflict ends the job quietly: the next finished run, or Dependabot's own rebase, starts it again.
+Anything else waits for a person. A major update, a red check, a commit by someone else, an update whose kind cannot be read, or a merge GitHub refuses gives the pull request the label `handwerk`, one comment that says why, and assigns it to the owner. The assignment is what makes GitHub mail them: a comment or an issue by a bot notifies only people who watch the repository. A check that is still running, a cancelled run or a conflict ends the job quietly: the next finished run, or Dependabot's own rebase, starts it again.
 
 | Input | Default | Role |
 | --- | --- | --- |
 | `workflows` | required | The caller's check workflows by `name:`, comma-separated, for example `CI,Security`. |
 | `pull-request` | empty | A pull request number for a run by hand. Empty: the pull request of the `workflow_run`. |
 | `dispatch-after-merge` | empty | A workflow file in the caller to start on the default branch after a merge. |
+| `assignee` | owner | Login that a `handwerk` pull request is assigned to. Empty: the owner of the repository when that is a user account; an organisation gets none. |
 | `dry-run` | `false` | Decide and report only. |
 
 The caller runs on `workflow_run` of its check workflows, so the job runs on the default branch with a token that can merge, also for a Dependabot pull request. It never checks out, builds or runs the code of the pull request: it reads the pull request, its commits and its checks through the API. zizmor reports `workflow_run` as a dangerous trigger; the example caller suppresses that finding on its trigger line and says why. A merge with `GITHUB_TOKEN` starts no `push` workflow, which is why `dispatch-after-merge` exists: `workflow_dispatch` is the one event that token may start. A pull request that changes a workflow file may be refused for the missing `workflows` permission; it then gets `handwerk` like any other refusal.
@@ -185,7 +186,7 @@ GitHub's own auto-merge does not fit a free private repository: without branch p
 3. It reads the live Worker version (`wrangler deployments status`), raises the patch version in `package.json` and `package-lock.json`, adds a `### Security` section to `CHANGELOG.md`, pushes that commit to the default branch and starts the caller's deploy workflow by hand. That workflow tests, deploys, runs its smoke check and creates the tag and the release, as for any release.
 4. When that run fails after production changed, it rolls the Worker back to the version from step 3 (`wrangler rollback`) and opens **Automatische beveiligingsrelease mislukt**. While that issue is open it does not try again. A release made of dependency updates has no database migration, so the code rollback is the whole rollback.
 
-It also opens **Kwetsbaarheid in de app zonder oplossing** for a high or critical advisory in a shipped package without any fixed version, and **Beveiligingscheck liep vast** when it errors. Every issue carries the label `handwerk` and closes by itself once its cause is gone, for example after the owner's own release.
+It also opens **Kwetsbaarheid in de app zonder oplossing** for a high or critical advisory in a shipped package without any fixed version, and **Beveiligingscheck liep vast** when it errors. Every issue carries the label `handwerk`, is assigned to the owner so that GitHub mails them, and closes by itself once its cause is gone, for example after the owner's own release.
 
 | Input | Default | Role |
 | --- | --- | --- |
@@ -199,6 +200,7 @@ It also opens **Kwetsbaarheid in de app zonder oplossing** for a high or critica
 | `prod-url` | empty | Checked after a rollback. |
 | `changelog-language` | `en` | `en` or `nl`. |
 | `node-version` | `22` | |
+| `assignee` | owner | Login that a `handwerk` issue is assigned to, as for `dependabot-automerge.yml`. |
 | `dry-run` | `false` | Decide and report only: no commit, deploy, rollback or issue. |
 
 The secret `cloudflare_api_token` is the caller's deploy token. Without it the workflow releases nothing, because it could not roll back. The commit is pushed with `GITHUB_TOKEN` straight to the default branch, which a free private repository allows; that push starts no workflow, and the deploy is started with `workflow_dispatch`.
