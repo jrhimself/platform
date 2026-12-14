@@ -15,6 +15,7 @@ This repository has no version numbers: a merge to `main` is the release and cal
 ### Changed
 
 - **Dependabot no longer opens a pull request for a major of `@types/node`.** `templates/dependabot.yml` ignores it: those types describe a newer Node.js, not a fix, so they are raised by hand together with the Node.js version.
+- **A new version waits 7 days before Dependabot proposes it.** `templates/dependabot.yml` sets `cooldown: default-days: 7` for npm and GitHub Actions, so a broken or malicious release is usually found before it merges by itself. Security updates do not wait.
 
 ## [2026-12-04]
 

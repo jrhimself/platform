@@ -216,6 +216,7 @@ Copy [`templates/dependabot.yml`](templates/dependabot.yml) to `.github/dependab
 - weekly, Monday, 06:00, `Europe/Amsterdam`
 - minor and patch updates grouped into one pull request per ecosystem
 - major updates left ungrouped, so `dependabot-automerge.yml` leaves them to a person, unless the caller names them in `allow-major`
+- a cooldown of 7 days: a new version waits a week before Dependabot proposes it, so a broken or malicious release is usually found before `dependabot-automerge.yml` merges it; security updates do not wait
 - majors of `@types/node` ignored: they describe a newer Node.js, not a fix, so they are raised by hand together with the Node.js version in CI and the runtime
 - commit prefixes `deps` and `ci`
 
