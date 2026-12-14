@@ -6,6 +6,17 @@ This repository has no version numbers: a merge to `main` is the release and cal
 
 ## [Unreleased]
 
+## [2026-12-14]
+
+### Added
+
+- **A major update of an action GitHub publishes merges by itself too, once every check is green.** `dependabot-automerge.yml` takes an optional `allow-major`: dependency names, `*` as a wildcard, whose major updates no longer wait for a person. The example caller sets `actions/*`, because such an action runs in the pull request's own CI. Without the input nothing changes.
+
+### Changed
+
+- **Dependabot no longer opens a pull request for a major of `@types/node`.** `templates/dependabot.yml` ignores it: those types describe a newer Node.js, not a fix, so they are raised by hand together with the Node.js version.
+- **A new version waits 7 days before Dependabot proposes it.** `templates/dependabot.yml` sets `cooldown: default-days: 7` for npm and GitHub Actions, so a broken or malicious release is usually found before it merges by itself. Security updates do not wait.
+
 ## [2026-12-04]
 
 ### Changed

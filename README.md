@@ -30,7 +30,7 @@ How an application repository puts these workflows together. GitHub bills every 
 | Security | `pull_request`, every Monday | `security.yml` | [`examples/private-caller.yml`](examples/private-caller.yml) |
 | Deploy test | `push` to `main`, or by hand for a branch | Deploy, smoke check, then `zap-baseline.yml` after a deploy of `main` | [`examples/deploy-test.yml`](examples/deploy-test.yml) |
 | Deploy prod | tag `v*`, or by hand on `main` | Tests and build once more, deploy, smoke check, then the tag and the release | [`examples/deploy-prod.yml`](examples/deploy-prod.yml) |
-| Dependabot automerge | `workflow_run` of the check workflows | `dependabot-automerge.yml`: merges a Dependabot pull request with only patch and minor updates once every check is green | [`examples/dependabot-automerge.yml`](examples/dependabot-automerge.yml) |
+| Dependabot automerge | `workflow_run` of the check workflows | `dependabot-automerge.yml`: merges a Dependabot pull request with only patch and minor updates, or majors named in `allow-major`, once every check is green | [`examples/dependabot-automerge.yml`](examples/dependabot-automerge.yml) |
 | Security release | after an automerge, a lockfile change on `main`, every Deploy prod, every Monday | `security-release.yml`: a fix in a package that ships goes to production as a patch release, with a rollback when the deploy fails | [`examples/security-release.yml`](examples/security-release.yml) |
 
 - **A merge deploys, it does not check again.** The pull request already checked that code. Test always shows what the next release will be.
@@ -160,20 +160,23 @@ Medium, low, and informational alerts do not fail the job. The URL is an input s
 
 - the pull request is by Dependabot, open, not a draft, and aims at the default branch;
 - every commit on it is by Dependabot;
-- every update in it is a patch or a minor version, read from the `updated-dependencies` block Dependabot writes in its commit message (a security update of an indirect dependency has no update type there; then the versions in the title decide);
+- every update in it is a patch or a minor version, or a major version of a dependency named in `allow-major`, read from the `updated-dependencies` block Dependabot writes in its commit message (a security update of an indirect dependency has no update type there; then the versions in the title decide);
 - each workflow named in `workflows` has a successful run on the head commit, and every other workflow run, check run and commit status on it is green, skipped or neutral.
 
-Anything else waits for a person. A major update, a red check, a commit by someone else, an update whose kind cannot be read, or a merge GitHub refuses gives the pull request the label `handwerk`, one comment that says why, and assigns it to the owner. The assignment is what makes GitHub mail them: a comment or an issue by a bot notifies only people who watch the repository. A check that is still running, a cancelled run or a conflict ends the job quietly: the next finished run, or Dependabot's own rebase, starts it again.
+Anything else waits for a person. Any other major update, a red check, a commit by someone else, an update whose kind cannot be read, or a merge GitHub refuses gives the pull request the label `handwerk`, one comment that says why, and assigns it to the owner. The assignment is what makes GitHub mail them: a comment or an issue by a bot notifies only people who watch the repository. A check that is still running, a cancelled run or a conflict ends the job quietly: the next finished run, or Dependabot's own rebase, starts it again.
 
 | Input | Default | Role |
 | --- | --- | --- |
 | `workflows` | required | The caller's check workflows by `name:`, comma-separated, for example `CI,Security`. |
 | `pull-request` | empty | A pull request number for a run by hand. Empty: the pull request of the `workflow_run`. |
 | `dispatch-after-merge` | empty | A workflow file in the caller to start on the default branch after a merge. |
+| `allow-major` | empty | Dependency names, comma-separated, whose major updates merge by themselves too once every check is green. `*` matches any characters. Empty: every major waits for a person. |
 | `assignee` | owner | Login that a `handwerk` pull request is assigned to. Empty: the owner of the repository when that is a user account; an organisation gets none. |
 | `dry-run` | `false` | Decide and report only. |
 
 The caller runs on `workflow_run` of its check workflows, so the job runs on the default branch with a token that can merge, also for a Dependabot pull request. It never checks out, builds or runs the code of the pull request: it reads the pull request, its commits and its checks through the API. zizmor reports `workflow_run` as a dangerous trigger; the example caller suppresses that finding on its trigger line and says why. A merge with `GITHUB_TOKEN` starts no `push` workflow, which is why `dispatch-after-merge` exists: `workflow_dispatch` is the one event that token may start. A pull request that changes a workflow file may be refused for the missing `workflows` permission; it then gets `handwerk` like any other refusal.
+
+The example caller sets `allow-major: actions/*`: a major of an action GitHub publishes (`actions/checkout`, `actions/setup-node`) runs in the pull request's own CI, so green checks show the pull request's workflows work with it. Deploy workflows do not run on a pull request and meet the new version after the merge. Keep other names out unless the checks prove them as well; a major of a library can pass every test and still change behaviour.
 
 GitHub's own auto-merge does not fit a free private repository: without branch protection there are no required checks for it to wait for.
 
@@ -212,7 +215,9 @@ Copy [`templates/dependabot.yml`](templates/dependabot.yml) to `.github/dependab
 - npm and `github-actions`
 - weekly, Monday, 06:00, `Europe/Amsterdam`
 - minor and patch updates grouped into one pull request per ecosystem
-- major updates left ungrouped, so `dependabot-automerge.yml` leaves them to a person
+- major updates left ungrouped, so `dependabot-automerge.yml` leaves them to a person, unless the caller names them in `allow-major`
+- a cooldown of 7 days: a new version waits a week before Dependabot proposes it, so a broken or malicious release is usually found before `dependabot-automerge.yml` merges it; security updates do not wait
+- majors of `@types/node` ignored: they describe a newer Node.js, not a fix, so they are raised by hand together with the Node.js version in CI and the runtime
 - commit prefixes `deps` and `ci`
 
 Duplicate the npm block with another `directory` when a repository has more than one lockfile root. This repository does not install that file: there is no package manifest here, and a live npm entry would fail.

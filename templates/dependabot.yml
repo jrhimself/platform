@@ -1,6 +1,10 @@
 # Copy to .github/dependabot.yml.
 # Minor and patch updates are grouped. Major updates stay as their own pull requests.
 # Commit subjects start with deps (npm) or ci (GitHub Actions).
+# A major of @types/node is ignored: it describes a newer Node.js, not a fix. Raise it by hand
+# together with the Node.js version in CI and the runtime.
+# A new version waits 7 days (cooldown) before Dependabot proposes it, so a broken or malicious
+# release is usually found before it merges by itself. Security updates do not wait.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -12,6 +16,12 @@ updates:
       timezone: Europe/Amsterdam
     commit-message:
       prefix: deps
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "@types/node"
+        update-types:
+          - version-update:semver-major
     groups:
       npm-minor-patch:
         patterns:
@@ -29,6 +39,8 @@ updates:
       timezone: Europe/Amsterdam
     commit-message:
       prefix: ci
+    cooldown:
+      default-days: 7
     groups:
       github-actions-minor-patch:
         patterns:

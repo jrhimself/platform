@@ -1,11 +1,12 @@
 # Merges a Dependabot pull request by itself once every check on it is green, when it holds only
-# patch and minor updates. Copy to .github/workflows/dependabot-automerge.yml, then:
+# patch and minor updates, or major updates of the actions GitHub publishes (`allow-major`).
+# Copy to .github/workflows/dependabot-automerge.yml, then:
 # - list the repository's own check workflows (their `name:`) under workflow_run.workflows and in
 #   `workflows` below, the same names in both places;
 # - set `dispatch-after-merge` to the workflow that has to follow a merge: security-release.yml
 #   for an application with a Deploy prod, the deploy workflow where a merge is the release, or
 #   leave it out.
-# A major update, a red check or anything unexpected gets the label `handwerk` and a comment.
+# Any other major update, a red check or anything unexpected gets the label `handwerk` and a comment.
 # See the README, "dependabot-automerge.yml".
 name: Dependabot automerge
 
@@ -53,4 +54,7 @@ jobs:
       workflows: CI,Security
       pull-request: ${{ inputs.pull-request }}
       dispatch-after-merge: security-release.yml
+      # A major of an action by GitHub itself runs in this pull request's own CI, so green checks
+      # show it works. Deploy workflows do not run on a pull request: they meet it after the merge.
+      allow-major: actions/*
       dry-run: ${{ inputs.dry-run == true }}
