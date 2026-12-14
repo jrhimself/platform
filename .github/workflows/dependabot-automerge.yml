@@ -1,7 +1,8 @@
 name: Dependabot automerge
 
 # Reusable. Merges a Dependabot pull request by itself once every check on it is green, when every
-# update in it is a patch or a minor version. Anything else waits for a person: a major update, a
+# update in it is a patch or a minor version, or a major version of a dependency the caller names in
+# `allow-major` (for example `actions/*`). Anything else waits for a person: any other major update, a
 # red check, a commit by someone other than Dependabot, an update whose kind cannot be read, or a
 # merge that GitHub refuses. That pull request gets the label `handwerk`, one comment that says why,
 # and is assigned to the owner (input `assignee`), because only the assignment makes GitHub mail them:
@@ -30,6 +31,11 @@ on:
         default: ""
       dispatch-after-merge:
         description: "Optional workflow file in the caller repository to start on the default branch after a merge, for example `security-release.yml`."
+        required: false
+        type: string
+        default: ""
+      allow-major:
+        description: "Comma-separated dependency names whose major updates may merge by themselves too, once every check is green. `*` matches any characters, so `actions/*` covers every action GitHub publishes. Empty: every major update waits for a person."
         required: false
         type: string
         default: ""
@@ -69,10 +75,12 @@ jobs:
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           DISPATCH: ${{ inputs.dispatch-after-merge }}
+          ALLOW_MAJOR: ${{ inputs.allow-major }}
           DRY_RUN: ${{ inputs.dry-run }}
           ASSIGNEE: ${{ inputs.assignee }}
         run: |
           python3 - <<'PY'
+          import fnmatch
           import json
           import os
           import re
@@ -86,6 +94,7 @@ jobs:
           BOT = "dependabot[bot]"
           LABEL = "handwerk"
           SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY")
+          ALLOW_MAJOR = [p.strip() for p in os.environ.get("ALLOW_MAJOR", "").split(",") if p.strip()]
           state = {"number": None}
 
 
@@ -191,6 +200,11 @@ jobs:
               return "patch"
 
 
+          def major_allowed(name):
+              """True when the caller lets a major update of this dependency merge by itself."""
+              return any(fnmatch.fnmatchcase(name, pattern) for pattern in ALLOW_MAJOR)
+
+
           def updates(commits, title):
               """(name, kind) for every dependency in the Dependabot metadata of the commits."""
               found = []
@@ -245,7 +259,10 @@ jobs:
               found = updates(commits, pull["title"])
               if not found:
                   needs_person(number, "unknown", "Uit de pull request is niet te lezen welke updates erin zitten.")
-              majors = [name for name, kind in found if kind == "major"]
+              majors = [name for name, kind in found if kind == "major" and not major_allowed(name)]
+              allowed = [name for name, kind in found if kind == "major" and major_allowed(name)]
+              if allowed:
+                  log("Major updates allowed by `allow-major`: " + ", ".join(allowed))
               if majors:
                   needs_person(number, "major",
                                f"Er zit een major-update in (`{'`, `'.join(majors)}`). Die kan iets breken, "
