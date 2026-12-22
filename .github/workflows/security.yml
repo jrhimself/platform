@@ -1,7 +1,16 @@
 name: Security
 
 # Reusable security checks for a caller repository.
-# CodeQL and OpenSSF Scorecard run only when visibility is public.
+#
+# visibility public:  one job per check, plus CodeQL and OpenSSF Scorecard. Public minutes are free.
+# visibility private: the same checks as steps of one job, `checks`. GitHub bills a private
+#                     repository per job, rounded up to a whole minute, so six short jobs cost six
+#                     minutes for about one minute of work.
+#
+# Both paths run the same scripts: a script is written once, in the public job, with a YAML anchor
+# (`run: &name |`), and `checks` repeats it with `run: *name`. An action's version and inputs are
+# written in both places; change them together.
+#
 # No secret is required. Optional secrets that are absent stay empty
 # and the jobs still run, including on Dependabot pull requests.
 
@@ -58,8 +67,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Every public job needs this one, so a private caller skips them all. A skipped job is not billed.
   preflight:
     name: preflight
+    if: ${{ inputs.visibility == 'public' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -73,7 +84,7 @@ jobs:
           SEMGREP_CONFIGS: ${{ inputs.semgrep-config }}
           NODE_VERSION: ${{ inputs.node-version }}
           CODEQL_LANGUAGES: ${{ inputs.codeql-languages }}
-        run: |
+        run: &validate-inputs |
           python3 - <<'PY'
           import os
           import re
@@ -130,7 +141,7 @@ jobs:
       - name: Check event
         env:
           EVENT_NAME: ${{ github.event_name }}
-        run: |
+        run: &check-event |
           case "$EVENT_NAME" in
             pull_request|push|workflow_dispatch|schedule)
               ;;
@@ -184,7 +195,7 @@ jobs:
 
       - name: Fail on high or critical
         if: ${{ !cancelled() }}
-        run: |
+        run: &judge-osv-results |
           python3 - <<'PY'
           import json
           import os
@@ -300,7 +311,7 @@ jobs:
       contents: read
     env:
       # 1.182.1 index digest, 2026-10-26.
-      SEMGREP_IMAGE: semgrep/semgrep@sha256:451b3d875c00dac7ed5db5293e584a07de11449a409c10b3c2d2652f429630b6
+      SEMGREP_IMAGE: &semgrep-image semgrep/semgrep@sha256:451b3d875c00dac7ed5db5293e584a07de11449a409c10b3c2d2652f429630b6
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -311,7 +322,7 @@ jobs:
         env:
           SEMGREP_CONFIGS: ${{ inputs.semgrep-config }}
           SCAN_DIRECTORY: ${{ inputs.working-directory }}
-        run: |
+        run: &semgrep-scan |
           python3 - <<'PY'
           import os
           import subprocess
@@ -387,7 +398,7 @@ jobs:
 
       # Callers pin jrhimself/platform by tag. Everything else stays hash-pinned.
       - name: Write zizmor policy
-        run: |
+        run: &zizmor-policy |
           cat > "${RUNNER_TEMP}/zizmor.yml" <<'EOF'
           rules:
             unpinned-uses:
@@ -472,3 +483,168 @@ jobs:
         with:
           sarif_file: results.sarif
           category: scorecard
+
+  # The private path: every check above that a private repository can run, in one job.
+  #
+  # A check runs whenever the checkout succeeded, also after an earlier check failed, so one run
+  # shows every finding. A failed step makes the job red by itself; `Result` names the failed
+  # checks and also fails when a check did not run at all.
+  checks:
+    name: checks
+    if: ${{ inputs.visibility != 'public' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read # gitleaks lists the commits on a pull request
+    env:
+      SEMGREP_IMAGE: *semgrep-image
+    steps:
+      - name: Validate inputs
+        env:
+          DECLARED_VISIBILITY: ${{ inputs.visibility }}
+          ACTUAL_VISIBILITY: ${{ github.event.repository.visibility }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          SEMGREP_CONFIGS: ${{ inputs.semgrep-config }}
+          NODE_VERSION: ${{ inputs.node-version }}
+          CODEQL_LANGUAGES: ${{ inputs.codeql-languages }}
+        run: *validate-inputs
+
+      # Only saves time: the image arrives while the other checks run. When this download fails,
+      # `docker run` in the Semgrep step downloads the image itself and reports the error.
+      - name: Start the Semgrep download
+        run: nohup docker pull --quiet "$SEMGREP_IMAGE" > "${RUNNER_TEMP}/semgrep-pull.log" 2>&1 &
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: "gitleaks: check event"
+        id: event
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: *check-event
+
+      # See the gitleaks job for the comments setting and the license.
+      - name: "gitleaks: scan commits"
+        id: gitleaks
+        if: ${{ !cancelled() && steps.event.outcome == 'success' }}
+        timeout-minutes: 10
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITLEAKS_LICENSE: ${{ secrets.gitleaks_license }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+      # Exit 128 (no lockfile) is swallowed by the image; the next step fails when the results
+      # file was not written.
+      - name: "dependencies: scan lockfiles"
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: google/osv-scanner-action/osv-scanner-action@b1d267aea5211fa648d9d442fa64b90dbdcbdd36 # v2.7.0
+        with:
+          scan-args: |-
+            --format=json
+            --output-file=osv-results.json
+            --recursive
+            --x-exclude=node_modules
+            --x-exclude=dist
+            --x-exclude=build
+            --x-exclude=coverage
+            ${{ inputs.working-directory }}
+
+      - name: "dependencies: fail on high or critical"
+        id: dependencies
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: *judge-osv-results
+
+      - name: "dependencies: upload OSV results"
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: osv-results
+          path: osv-results.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: "zizmor: write policy"
+        id: policy
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: *zizmor-policy
+
+      - name: "zizmor: audit workflows"
+        id: zizmor
+        if: ${{ !cancelled() && steps.policy.outcome == 'success' }}
+        timeout-minutes: 10
+        uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
+        with:
+          version: "1.31.1"
+          advanced-security: false
+          annotations: true
+          online-audits: true
+          collect: workflows
+          config: ${{ runner.temp }}/zizmor.yml
+
+      # gitleaks and OSV-Scanner leave their results in the workspace. Semgrep reads untracked
+      # files too, so it gets the checkout back as it was.
+      - name: Remove the results of the earlier checks
+        id: clean
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          git reset --hard --quiet
+          git clean -ffdxq
+
+      - name: "semgrep: scan"
+        id: semgrep
+        if: ${{ !cancelled() && steps.clean.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          SEMGREP_CONFIGS: ${{ inputs.semgrep-config }}
+          SCAN_DIRECTORY: ${{ inputs.working-directory }}
+        run: *semgrep-scan
+
+      # Last of the checks: this action registers a problem matcher that stays active for the rest
+      # of the job and could turn lines of another tool into annotations.
+      - name: "actionlint: lint workflows"
+        id: actionlint
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 5
+        uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+        with:
+          version: "1.7.12"
+          shellcheck: true
+          pyflakes: false
+
+      - name: Result
+        if: ${{ !cancelled() }}
+        env:
+          GITLEAKS: ${{ steps.gitleaks.outcome }}
+          DEPENDENCIES: ${{ steps.dependencies.outcome }}
+          SEMGREP: ${{ steps.semgrep.outcome }}
+          ACTIONLINT: ${{ steps.actionlint.outcome }}
+          ZIZMOR: ${{ steps.zizmor.outcome }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+
+          words = {"success": "passed", "failure": "FAILED"}
+          checks = ["gitleaks", "dependencies", "semgrep", "actionlint", "zizmor"]
+          results = {
+              check: words.get(os.environ[check.upper()], "DID NOT RUN") for check in checks
+          }
+          table = ["| Check | Result |", "| --- | --- |"]
+          table += [f"| {check} | {result} |" for check, result in results.items()]
+          print("\n".join(table))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write("\n".join(table) + "\n")
+          bad = [f"{check} {result}" for check, result in results.items() if result != "passed"]
+          if bad:
+              print(f"::error title=Security checks::{', '.join(bad)}")
+              sys.exit(1)
+          PY
