@@ -1,5 +1,7 @@
 # Security caller for a private repository. Copy to .github/workflows/security.yml.
-# visibility: private skips CodeQL and Scorecard.
+# visibility: private skips CodeQL and Scorecard, and runs every other check in one job,
+# `security / checks`: GitHub bills a private repository per job, rounded up to a whole minute.
+# The job is red when any check fails; the run summary lists the result of each check.
 # Every pull request and every Monday. A merge to main does not run it again: the pull
 # request already scanned that code, and the schedule scans the whole git history.
 # The checks of the application itself are in ci.yml; see "Recommended pipeline" in the README.

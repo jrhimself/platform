@@ -6,6 +6,12 @@ This repository has no version numbers: a merge to `main` is the release and cal
 
 ## [Unreleased]
 
+## [2026-12-22]
+
+### Changed
+
+- **The security checks of a private repository run in one job, `security / checks`, and cost 1 or 2 billed minutes a run instead of 6.** GitHub bills a private repository per job, rounded up to a whole minute, and `security.yml` ran six short jobs. A caller with `visibility: private` now gets the same input validation, gitleaks, OSV-Scanner, Semgrep, actionlint and zizmor as steps of one job. A check runs also after an earlier one failed, the job is red when any check failed or did not run, and the run summary lists the result of each. A public caller keeps its separate jobs under the same names. Inputs, secrets and the permissions a caller grants are unchanged: a private caller only raises its pin. A branch rule that names `security / gitleaks` or another separate job must name `security / checks` instead.
+
 ## [2026-12-14]
 
 ### Added

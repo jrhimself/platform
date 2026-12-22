@@ -22,7 +22,7 @@ Dependabot groups minor and patch updates for npm (`deps`) and GitHub Actions (`
 
 ## Recommended pipeline
 
-How an application repository puts these workflows together. GitHub bills every job per started minute, so every check runs once: on the pull request, and not again after the merge.
+How an application repository puts these workflows together. GitHub bills every job of a private repository per started minute, so every check runs once: on the pull request, and not again after the merge. For the same reason the security checks of a private repository share one job.
 
 | Workflow | Runs on | What | Example |
 | --- | --- | --- | --- |
@@ -61,15 +61,15 @@ Optional secrets, both safe to omit:
 | `gitleaks_license` | Organization accounts, where upstream gitleaks-action requires a license. Personal accounts leave it empty. |
 | `scorecard_token` | A PAT with extra read scope. Without it, Scorecard uses the workflow token and the Branch-Protection check is inconclusive. |
 
-Jobs:
+Checks. In a public repository each one is a job of its own; in a private repository they are steps of the job `checks` ([Public and private](#public-and-private)).
 
-| Job | Always | Failure |
+| Check | Runs | Failure |
 | --- | --- | --- |
-| gitleaks | Yes | A secret in the commits of a `pull_request` or `push`. `workflow_dispatch` and `schedule` scan the tree the action checks out. |
-| dependencies | Yes | OSV finds a high or critical vulnerability, or it does not write a results file. Medium, low, and unscored findings are printed and do not fail the job. |
-| semgrep | Yes | Any finding from the configured JavaScript and TypeScript packs. Metrics are off, and no Semgrep token is set. |
-| actionlint | Yes | Invalid workflow syntax. |
-| zizmor | Yes | A workflow audit finding. Annotations are on. Code scanning upload is off, so private repositories and Dependabot do not need Advanced Security. |
+| gitleaks | Always | A secret in the commits of a `pull_request` or `push`. `workflow_dispatch` and `schedule` scan the tree the action checks out. |
+| dependencies | Always | OSV finds a high or critical vulnerability, or it does not write a results file. Medium, low, and unscored findings are printed and do not fail the job. |
+| semgrep | Always | Any finding from the configured JavaScript and TypeScript packs. Metrics are off, and no Semgrep token is set. |
+| actionlint | Always | Invalid workflow syntax. |
+| zizmor | Always | A workflow audit finding. Annotations are on. Code scanning upload is off, so private repositories and Dependabot do not need Advanced Security. |
 | codeql | `visibility: public` and `codeql: true` | The analysis itself errors. Findings are uploaded to code scanning and do not fail the job by themselves. |
 | scorecard | `visibility: public` and `scorecard: true` | The Scorecard run errors. The numeric score does not fail the job. Results are published to the OpenSSF API only on a push to the default branch. |
 
@@ -79,7 +79,24 @@ Call this workflow from `pull_request`, `push`, `workflow_dispatch`, or `schedul
 
 ### Public and private
 
-`visibility: public` adds CodeQL (`github/codeql-action`) and OpenSSF Scorecard (`ossf/scorecard-action`). `visibility: private` skips both. Passing `public` for a private repository fails the preflight job before CodeQL starts, because a free private repository cannot upload CodeQL results.
+`visibility: public` adds CodeQL (`github/codeql-action`) and OpenSSF Scorecard (`ossf/scorecard-action`). `visibility: private` skips both. Passing `public` for a private repository fails the preflight job before CodeQL starts, because a free private repository cannot upload CodeQL results. Passing `private` for a public repository fails `checks` before any check starts.
+
+| | `public` | `private` |
+| --- | --- | --- |
+| Jobs | `preflight`, then one job per check | `checks`: validate the inputs, then every check as a step |
+| Name on a pull request | `security / gitleaks`, `security / semgrep`, … | `security / checks`; the other names show as skipped |
+| Billed | Nothing | 1 or 2 minutes a run. Separate jobs cost 6: GitHub rounds every job up to a whole minute |
+
+(The part before the slash is the caller's own job name.)
+
+In `checks` a check also runs after an earlier one failed, so one run shows every finding. The job is red when any check failed or did not run, and its last step, `Result`, puts the result of each check in the run summary and names the failed ones in an annotation.
+
+Two things follow from the shared job:
+
+- **A branch rule of a private repository must require `security / checks`**, not `security / gitleaks` and the like. GitHub counts a skipped required check as passed, so a rule with an old name would let everything through. Branch rules on a private repository need GitHub Pro.
+- The tools share one runner and one token, `contents: read` and `pull-requests: read`. The public jobs stay separated from each other.
+
+The scripts exist once: the public jobs define them with a YAML anchor (`run: &name |`) and `checks` repeats them (`run: *name`). The version and the inputs of an action are written in both places, so change both.
 
 For a public repository, turn on **Secret scanning** and **Push protection** under Settings → Code security. Those are repository settings, not workflows, and they are not available on a private repository without GitHub Advanced Security. gitleaks covers committed secrets on both kinds of repository.
 
@@ -96,6 +113,8 @@ A caller that sets `permissions` puts a ceiling on the called workflow. Grant ev
 - Every caller: `contents: read`, and `pull-requests: read` for gitleaks on pull requests.
 - Public CodeQL: also `actions: read` and `security-events: write`.
 - Public Scorecard: also `id-token: write` (publish) and `security-events: write` (SARIF upload).
+
+A private caller grants the public scopes too: GitHub checks the permissions of every job in the called workflow at startup, also of the jobs it then skips.
 
 A caller that omits `permissions` uses the permissions declared on each job in the reusable workflow.
 
@@ -241,7 +260,7 @@ After this change is merged, tag that commit `v1` and publish the release from t
 ## Limitations
 
 - Private consumer repositories were not readable while these workflows were written. The end-to-end workflow matches a conventional npm Playwright layout, including a package in `e2e/`, and the command is overridable.
-- `visibility` is an input. Preflight rejects it when the event payload disagrees. A caller that lies, and whose event has no visibility field, can still request the public jobs.
+- `visibility` is an input. The first step (`preflight`, or `checks` for a private caller) rejects it when the event payload disagrees. A caller that lies, and whose event has no visibility field, can still request the public jobs.
 - CodeQL findings do not fail the workflow. They show up in code scanning on public repositories, except on Dependabot pull requests, where the upload is skipped because the token cannot write security events.
 - Scorecard does not fail on a low score. SARIF upload is best-effort so a repository with code scanning still turned off does not go red. Publishing to the OpenSSF API happens on a push to the default branch.
 - OSV fails the job for high and critical CVSS scores (7.0 and above), and for a GitHub advisory severity of high or critical when the score is missing. Unscored advisories are listed and do not fail the job. The upstream action turns a missing lockfile into a warning and exit 0; this workflow still fails that case, because the results file is absent.
